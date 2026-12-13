@@ -1,6 +1,6 @@
 cask "wifi-lens" do
-  version "2.0.1"
-  sha256 "c3b2fc8bf53f97cbf87b096da00a85ffdc5eb650f06f674dcb457d5003569399"
+  version "2.1.1"
+  sha256 "44a265347fe0f517ff3cd3236d40510835b7167b0be9d439be864d8bf9c998b4"
 
   url "https://github.com/SHIINASAMA/wifi-lens/releases/download/v#{version}/WiFiLens.dmg"
   name "WiFi Lens"
