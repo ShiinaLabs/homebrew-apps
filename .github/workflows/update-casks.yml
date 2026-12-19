@@ -10,63 +10,86 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: update-casks
   cancel-in-progress: true
 
 jobs:
-  update:
-    runs-on: macos-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG_INPUT: ${{ inputs.tag }}
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+      blob: ${{ steps.plan.outputs.blob }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Register local Tap
-        run: brew tap --custom-remote ShiinaLabs/apps "$GITHUB_WORKSPACE"
-
-      - name: Update WiFi Lens Cask
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check stable release against the cask and pending PR
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ -n "$TAG_INPUT" ]]; then
-            scripts/update-wifi-lens-cask.sh "$TAG_INPUT"
-          else
-            scripts/update-wifi-lens-cask.sh
-          fi
+          candidate="$(scripts/update-wifi-lens-cask.sh --plan "$TAG_INPUT")"
+          [[ -n "$candidate" ]] || exit 0
+          read -r version sha256 <<<"$candidate"
+          scripts/update-wifi-lens-cask.sh --apply "$version" "$sha256"
+          blob="$(git hash-object Casks/wifi-lens.rb)"
+          needed="$(.github/scripts/wifi-lens-update-pr.sh check "$version" "$sha256" "$blob")"
+          [[ "$needed" == needed ]] || exit 0
+          printf 'version=%s\nsha256=%s\nblob=%s\n' "$version" "$sha256" "$blob" >> "$GITHUB_OUTPUT"
 
-      - name: Detect changes
-        id: diff
-        run: |
-          if git diff --quiet -- Casks/wifi-lens.rb; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Open update pull request
-        if: steps.diff.outputs.changed == 'true'
+  validate:
+    needs: check
+    if: needs.check.outputs.version != ''
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate the exact candidate in the local tap
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          SHA256: ${{ needs.check.outputs.sha256 }}
+          BLOB: ${{ needs.check.outputs.blob }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          VERSION="$(sed -n 's/^  version "\([^"]*\)"$/\1/p' Casks/wifi-lens.rb)"
-          BRANCH="automation/update-wifi-lens-$VERSION"
+          scripts/update-wifi-lens-cask.sh --apply "$VERSION" "$SHA256"
+          brew tap --custom-remote ShiinaLabs/apps "$GITHUB_WORKSPACE"
+          tap="$(brew --repository ShiinaLabs/apps)"
+          cp Casks/wifi-lens.rb "$tap/Casks/wifi-lens.rb"
+          actual="$(git hash-object "$tap/Casks/wifi-lens.rb")"
+          [[ "$actual" == "$BLOB" ]]
+          brew style --cask ShiinaLabs/apps/wifi-lens
+          brew audit --cask --strict --online ShiinaLabs/apps/wifi-lens
 
-          if gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -q '^1$'; then
-            echo "An update pull request for $VERSION is already open."
-            exit 0
-          fi
-
-          git config user.name "ShiinaLabs Homebrew Bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
-            git fetch origin "refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
-          fi
-          git switch -C "$BRANCH"
-          git add Casks/wifi-lens.rb
-          git commit -m "chore: update WiFi Lens Cask to $VERSION"
-          git push --force-with-lease --set-upstream origin "$BRANCH"
-          gh pr create --base main --head "$BRANCH" --title "chore: update WiFi Lens Cask to $VERSION" --body "Updates the WiFi Lens Cask to the published GitHub Release artifact for $VERSION."
+  publish:
+    needs: [check, validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Publish validated update as a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          SHA256: ${{ needs.check.outputs.sha256 }}
+          BLOB: ${{ needs.check.outputs.blob }}
+        run: .github/scripts/wifi-lens-update-pr.sh publish "$VERSION" "$SHA256" "$BLOB"
