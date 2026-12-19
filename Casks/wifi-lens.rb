@@ -7,6 +7,11 @@ cask "wifi-lens" do
   desc "Native Wi-Fi analysis and network diagnostics"
   homepage "https://wifi-lens.shiinalabs.com/"
 
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
   auto_updates true
   depends_on macos: :sonoma
 
