@@ -67,11 +67,23 @@ jobs:
         run: |
           set -euo pipefail
           scripts/update-wifi-lens-cask.sh --apply "$VERSION" "$SHA256"
-          brew tap --custom-remote ShiinaLabs/apps "$GITHUB_WORKSPACE"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew tap ShiinaLabs/apps
           tap="$(brew --repository ShiinaLabs/apps)"
+          remote="$(git -C "$tap" remote get-url origin)"
+          shopt -s nocasematch
+          [[ "$remote" =~ ^https://github\.com/shiinalabs/homebrew-apps(\.git)?$ ]]
+          base="$(git rev-parse HEAD)"
+          if ! git -C "$tap" cat-file -e "$base^{commit}" 2>/dev/null; then git -C "$tap" fetch --no-tags origin "$base"; fi
+          git -C "$tap" switch --detach "$base"
+          [[ -f "$tap/Casks/wifi-lens.rb" && ! -L "$tap/Casks/wifi-lens.rb" ]]
           cp Casks/wifi-lens.rb "$tap/Casks/wifi-lens.rb"
           actual="$(git hash-object "$tap/Casks/wifi-lens.rb")"
           [[ "$actual" == "$BLOB" ]]
+          XDG_CONFIG_HOME="$(mktemp -d "$RUNNER_TEMP/brew-validate.XXXXXXXX")"
+          export XDG_CONFIG_HOME
+          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
+          brew trust --cask shiinalabs/apps/wifi-lens
           brew style --cask ShiinaLabs/apps/wifi-lens
           brew audit --cask --strict --online ShiinaLabs/apps/wifi-lens
 

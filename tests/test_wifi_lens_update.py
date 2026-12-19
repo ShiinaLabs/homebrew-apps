@@ -22,6 +22,9 @@ with (world / "calls").open("a") as log:
 if args[:1] == ["api"] and "/releases/" in args[1]:
     tag_fixture = world / ("tag-" + args[1].split("/")[-1])
     print((tag_fixture if "/releases/tags/" in args[1] and tag_fixture.exists() else world / "release").read_text())
+elif args[:1] == ["api"] and "/collaborators/" in args[1]:
+    if os.environ.get("PERMISSION_ERROR"): sys.exit(1)
+    print(os.environ.get("WRITER_PERMISSION", "read"))
 elif args[:2] == ["pr", "list"]:
     if os.environ.get("LIST_ERROR"): sys.exit(9)
     assert args[args.index("--base")+1] == "main"
@@ -41,15 +44,35 @@ Path(sys.argv[sys.argv.index("--output")+1]).write_bytes((world/"dmg").read_byte
 BREW = r'''#!/usr/bin/env python3
 import os, subprocess, sys
 from pathlib import Path
-world = Path(os.environ["WORLD"]); tap = world/"tap"; cask = tap/"Casks/wifi-lens.rb"
-if sys.argv[1] == "tap":
-    cask.parent.mkdir(parents=True, exist_ok=True)
-    cask.write_bytes(subprocess.check_output(["git", "show", "HEAD:Casks/wifi-lens.rb"]))
-elif sys.argv[1] == "--repository": print(tap)
-elif sys.argv[1] in ("style", "audit"):
-    value = subprocess.check_output(["git", "hash-object", str(cask)], text=True).strip()
-    with (world/"calls").open("a") as log: print("brew", sys.argv[1], value, file=log)
-    if os.environ.get("BREW_FAILURE") == sys.argv[1]: sys.exit(1)
+world = Path(os.environ["WORLD"]); tap = world/"tap"
+args = sys.argv[1:]
+if args[0] == "tap":
+    assert args == ["tap", "ShiinaLabs/apps"]
+    if not tap.exists():
+        # Entirely synthetic repository/CLI; GIT_ALLOW_PROTOCOL=file forbids network.
+        subprocess.run(["git", "clone", "-q", str(world/"origin"), str(tap)], check=True)
+        remote = os.environ.get("FIXTURE_BREW_REMOTE", "https://github.com/shiinalabs/homebrew-apps")
+        subprocess.run(["git", "-C", str(tap), "remote", "set-url", "origin", remote], check=True)
+elif args[0] == "--repository": print(tap)
+elif args[0] == "trust":
+    assert len(args) == 3 and args[1] == "--cask" and args[2].startswith("shiinalabs/apps/")
+    origin = subprocess.check_output(["git", "-C", str(tap), "remote", "get-url", "origin"], text=True).strip()
+    if origin != "https://github.com/shiinalabs/homebrew-apps":
+        sys.exit("Homebrew 6 refuses individual trust for a custom tap remote")
+    config = Path(os.environ["XDG_CONFIG_HOME"])
+    assert config.parent == Path(os.environ["RUNNER_TEMP"]) and config.is_dir()
+    with (config/"trusted-casks").open("a") as f: print(args[2].split("/")[-1], file=f)
+    with (world/"calls").open("a") as log: print("brew", *args, file=log)
+elif args[0] in ("style", "audit"):
+    assert "--tap" not in args and "--cask" in args
+    if args[0] == "audit": assert "--strict" in args and "--online" in args
+    names = [arg.split("/")[-1] for arg in args[1:] if not arg.startswith("-")]
+    approved = (Path(os.environ["XDG_CONFIG_HOME"])/"trusted-casks").read_text().splitlines()
+    for name in names:
+        assert name in approved
+        value = subprocess.check_output(["git", "hash-object", str(tap/"Casks"/(name+".rb"))], text=True).strip()
+        with (world/"calls").open("a") as log: print("brew", args[0], value, file=log)
+    if os.environ.get("BREW_FAILURE") == args[0]: sys.exit(1)
 else: sys.exit("Unexpected brew command")
 '''
 
@@ -69,7 +92,7 @@ class UpdateCaskTests(unittest.TestCase):
         (w/"bin").mkdir()
         for name, body in (("gh", GH), ("curl", CURL), ("brew", BREW)):
             f = w/"bin"/name; f.write_text(body); f.chmod(0o755)
-        self.env = dict(os.environ, PATH=str(w/"bin")+":"+os.environ["PATH"], WORLD=str(w),
+        self.env = dict(os.environ, RUNNER_TEMP=str(w), PATH=str(w/"bin")+":"+os.environ["PATH"], WORLD=str(w),
                         GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file",
                         GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
                         GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid",
@@ -82,6 +105,7 @@ class UpdateCaskTests(unittest.TestCase):
             shutil.copytree(ROOT/name, self.work/name)
         (self.work/"Casks").mkdir()
         (self.work/CASK).write_text(f'cask "wifi-lens" do\n  version "2.1.1"\n  sha256 "{OLD}"\nend\n')
+        (self.work/"Casks/kipless.rb").write_text(f'cask "kipless" do\n  version "1.2.1"\n  sha256 "{OLD}"\nend\n')
         self.git("init", "-q", "-b", "main")
         self.git("add", "."); self.git("commit", "-qm", "fixture")
         self.git("clone", "-q", "--bare", str(self.work), str(w/"origin"))
@@ -279,6 +303,97 @@ class UpdateCaskTests(unittest.TestCase):
                            GIT_CONFIG_VALUE_1="sed 's/2[.]1[.]2/2.1.9/g'", **out)
         self.assertNotEqual(result.returncode, 0); self.assertIn("Final Git tree", result.stderr)
         self.assertNotIn("gh pr create", self.calls())
+
+    def audit_pipeline(self, changes=(), event="pull_request", stale=False, same_repo=False, **extra):
+        # In a normal PR run only reviewed main is checked out. Its Git database
+        # receives a merge ref; the workflow must never execute anything from it.
+        base = self.git("rev-parse", "HEAD")
+        for path, data in changes:
+            f = self.work/path
+            if data is None: f.unlink()
+            elif isinstance(data, tuple):
+                if f.exists(): f.unlink()
+                f.symlink_to(data[0])
+            else:
+                f.parent.mkdir(parents=True, exist_ok=True); f.write_text(data)
+        if changes:
+            self.git("add", "-A"); self.git("commit", "-qm", "fixture input")
+        tested = self.git("rev-parse", "HEAD")
+        is_pr = event == "pull_request"
+        self.git("push", "-q", "origin", "HEAD:"+("refs/pull/73/merge" if is_pr else "refs/heads/main"))
+        checkout = self.world/"audit-checkout"
+        self.git("clone", "-q", str(self.world/"origin"), str(checkout))
+        self.git("checkout", "--detach", base if is_pr else tested, cwd=checkout)
+        audit = json.loads(subprocess.check_output(["ruby", "-ryaml", "-rjson", "-e",
+            'puts JSON.generate(YAML.load_file(ARGV.first)["jobs"]["audit"]["steps"])',
+            str(ROOT/".github/workflows/audit.yml")], text=True))
+        self.assertFalse(audit[0]["with"]["persist-credentials"])
+        self.assertIn("refs/heads/main", audit[0]["with"]["ref"])
+        env = dict(GITHUB_SHA=("0"*40 if stale else tested), PR_NUMBER=("73" if is_pr else ""),
+                   GITHUB_REF=("refs/pull/73/merge" if is_pr else "refs/heads/main"), GITHUB_WORKSPACE=str(checkout),
+                   SAME_REPOSITORY=str(same_repo).lower(), GITHUB_ACTOR="maintainer", **extra)
+        for step in audit[1:]:
+            result = self.run_cmd("bash", "-c", step["run"], cwd=checkout, check=False, **env)
+            if result.returncode: break
+        return result
+
+    def test_pull_request_audit_only_loads_numeric_updates_from_reviewed_templates(self):
+        new = (self.work/CASK).read_text().replace("2.1.1","2.1.2").replace(OLD, NEW)
+        result = self.audit_pipeline([(CASK, new), (".rubocop.yml", "# PR-only configuration fixture"),
+                                      ("scripts/marker", "PR-only text file")])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.world/"tap"/CASK).read_text(), new)
+        self.assertFalse((self.world/"tap/.rubocop.yml").exists())
+        self.assertFalse((self.world/"tap/scripts/marker").exists())
+        self.assertIn("brew trust --cask shiinalabs/apps/kipless", self.calls())
+        self.assertIn("brew trust --cask shiinalabs/apps/wifi-lens", self.calls())
+        self.assertEqual(self.calls().count("brew audit "), 2)
+        self.assertEqual(self.calls().count("brew style "), 2)
+        self.assertFalse(list(self.world.glob("brew-audit.*")))
+
+    def test_pr_definition_change_fails_before_trust(self):
+        changed = (self.work/CASK).read_text().replace("end", '  desc "New maintainer wording"\nend')
+        result = self.audit_pipeline([(CASK, changed)], WRITER_PERMISSION="admin")
+        self.assertNotEqual(result.returncode, 0); self.assertIn("manual review", result.stderr)
+        self.assertFalse(self.calls()); self.assertFalse((self.world/"tap").exists())
+
+    def test_pr_symlink_fails_before_trust(self):
+        result = self.audit_pipeline([(CASK, ("kipless.rb",))])
+        self.assertNotEqual(result.returncode, 0); self.assertIn("manual review", result.stderr)
+        self.assertFalse(self.calls())
+
+    def test_new_pr_cask_or_stale_merge_never_passes_as_audited(self):
+        result = self.audit_pipeline([("Casks/new-cask.rb", 'cask "new-cask" do\nend\n')])
+        self.assertNotEqual(result.returncode, 0); self.assertIn("maintainer", result.stderr)
+        shutil.rmtree(self.world/"audit-checkout")
+        result = self.audit_pipeline(stale=True)
+        self.assertNotEqual(result.returncode, 0); self.assertIn("different commit", result.stderr)
+        self.assertFalse(self.calls())
+
+    def test_published_main_audits_legitimate_new_and_changed_definitions(self):
+        revised = (self.work/CASK).read_text().replace("end", '  desc "Revised, reviewed wording"\nend')
+        result = self.audit_pipeline([(CASK, revised), ("Casks/new-cask.rb", 'cask "new-cask" do\nend\n')], event="push")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.world/"tap"/CASK).read_text(), revised)
+        self.assertEqual(self.calls().count("brew audit "), 3)
+        self.assertIn("brew trust --cask shiinalabs/apps/new-cask", self.calls())
+
+    def test_verified_writer_can_audit_an_actual_new_cask_on_repository_pr(self):
+        value = 'cask "extra" do\n  desc "A maintained cask"\nend\n'
+        result = self.audit_pipeline([("Casks/extra.rb", value)], same_repo=True, WRITER_PERMISSION="write")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.world/"tap/Casks/extra.rb").read_text(), value)
+        self.assertIn("brew trust --cask shiinalabs/apps/extra", self.calls())
+        self.assertEqual(self.calls().count("brew audit "), 3)
+
+    def test_same_repo_but_unverified_writer_cannot_expand_trusted_definitions(self):
+        result = self.audit_pipeline([("Casks/unverified.rb", "example")], same_repo=True, PERMISSION_ERROR="1")
+        self.assertNotEqual(result.returncode, 0); self.assertIn("limiting this PR", result.stderr)
+        self.assertNotIn("brew trust", self.calls()); self.assertFalse((self.world/"tap").exists())
+
+    def test_audit_rejects_noncanonical_origin_before_trusting_any_cask(self):
+        result = self.audit_pipeline(FIXTURE_BREW_REMOTE="https://example.invalid/homebrew-apps")
+        self.assertNotEqual(result.returncode, 0); self.assertNotIn("brew trust", self.calls())
 
 if __name__ == "__main__":
     unittest.main()
