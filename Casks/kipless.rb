@@ -1,6 +1,6 @@
 cask "kipless" do
-  version "1.2.1"
-  sha256 "b860bbb2d0fea56006f7850be366dee9b44a3965d3644906cd5dd8384511321e"
+  version "1.3.0"
+  sha256 "d15bbb81390e9f57027fddbdec5716a91c490c007efb9537d2f58ca824f7e310"
 
   url "https://github.com/ShiinaLabs/Kipless/releases/download/v#{version}/Kipless.dmg"
   name "Kipless"
